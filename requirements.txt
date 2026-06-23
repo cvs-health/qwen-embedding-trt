@@ -1,0 +1,5 @@
+torch>=2.4
+transformers>=4.51
+numpy>=1.24
+onnx>=1.16
+requests>=2.28
