@@ -39,7 +39,7 @@ class TestFindTrtexec:
 
 
 @pytest.mark.gpu
-class TestBuildEngineE2E:
+class TestBuildEngineGPU:
     """Integration test requiring a GPU, trtexec, and an exported ONNX model.
 
     Set QWEN_TRT_ONNX to opt in. The explicit artifact prevents this test from
