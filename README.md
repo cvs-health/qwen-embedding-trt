@@ -70,7 +70,7 @@ The non-obvious bits, in order of how much time they cost us:
 Flash Attention has no ONNX op representation. Eager attention lowers to standard primitives (matmul, softmax) that ONNX can express. This costs ~3-5× inference speed vs Flash, but is a hard prerequisite for the ONNX path.
 
 ### 2. Monkey-patching transformers' vmap-based mask builder
-`transformers >= 4.51` builds the causal mask via `_vmap_for_bhqkv` which calls `torch.vmap`. Both ONNX exporters (TorchScript and dynamo) fail on vmap with `AssertionError: ProxyTorchDispatchMode not registered`. We replace `create_causal_mask` and `create_sliding_window_causal_mask` with broadcast-only equivalents using only ops ONNX supports. See [`src/qwen_embedding_trt/wrapper.py`](src/qwen_embedding_trt/wrapper.py).
+`transformers >= 4.53.3,<5` builds the causal mask via `_vmap_for_bhqkv` which calls `torch.vmap`. Both ONNX exporters (TorchScript and dynamo) fail on vmap with `AssertionError: ProxyTorchDispatchMode not registered`. We replace `create_causal_mask` and `create_sliding_window_causal_mask` with broadcast-only equivalents using only ops ONNX supports. The version range is deliberately bounded because this workaround patches private Transformers APIs; unsupported API changes fail fast before export. See [`src/qwen_embedding_trt/wrapper.py`](src/qwen_embedding_trt/wrapper.py).
 
 ### 3. `dynamo=False` to force TorchScript ONNX path
 PyTorch 2.5's `torch.onnx.export` defaults to dynamo, which emits at opset 21 and asks `onnxscript` to downconvert to opset 17. That downconversion fails with a C-API assertion in `onnxscript 0.7` and silently writes a 10 MB stub. TorchScript emits opset 17 natively — slower at export time but actually produces the model.

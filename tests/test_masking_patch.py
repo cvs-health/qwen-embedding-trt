@@ -1,94 +1,125 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 CVS Health Corporation. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify the broadcast-only mask matches a hand-computed reference.
-
-These tests don't require transformers to be installed (they reproduce the
-patched function directly) — they just lock in the math so a regression in
-the patch is caught immediately.
-"""
+"""Tests for the production masking functions installed during ONNX export."""
 
 from __future__ import annotations
 
 import pytest
 
 torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+
+from qwen_embedding_trt.wrapper import (  # noqa: E402
+    _create_export_causal_mask,
+    _create_export_sliding_window_causal_mask,
+    patch_masking_for_export,
+)
 
 
-def _broadcast_causal_mask(
-    bsz: int,
-    seq_len: int,
-    kv_len: int,
-    attention_mask: torch.Tensor,
-    dtype: torch.dtype = torch.float32,
-    device: str = "cpu",
-) -> torch.Tensor:
-    """The same broadcast-only causal mask the patch installs.
-
-    Kept inline here so tests fail clearly if the patch's math drifts.
-    """
-    cache_position = torch.arange(seq_len, device=device)
-    q_pos = cache_position.unsqueeze(1)
-    k_idx = torch.arange(kv_len, device=device).unsqueeze(0)
-    causal = (q_pos >= k_idx).unsqueeze(0).unsqueeze(0)
-    pad = attention_mask[:, None, None, :].to(torch.bool)
-    additive = torch.zeros(bsz, 1, seq_len, kv_len, dtype=dtype, device=device)
-    return additive.masked_fill(~(causal & pad), torch.finfo(dtype).min)
-
-
-class TestBroadcastCausalMask:
-    def test_shape(self):
-        attn = torch.ones((2, 8), dtype=torch.long)
-        mask = _broadcast_causal_mask(bsz=2, seq_len=8, kv_len=8, attention_mask=attn)
-        assert mask.shape == (2, 1, 8, 8)
-
-    def test_lower_triangular_for_full_attention(self):
-        """When attention_mask is all ones, the mask should be a strict
-        lower-triangular pattern (additive 0 on/below diagonal, -inf above)."""
-        attn = torch.ones((1, 4), dtype=torch.long)
-        mask = _broadcast_causal_mask(bsz=1, seq_len=4, kv_len=4, attention_mask=attn)
-        m = mask[0, 0]  # (4, 4)
-        # Diagonal and below should be 0.
-        for i in range(4):
-            for j in range(i + 1):
-                assert m[i, j].item() == 0.0
-        # Above the diagonal should be -inf-equivalent.
-        for i in range(4):
-            for j in range(i + 1, 4):
-                assert m[i, j].item() < -1e30
-
-    def test_padding_blocks_attention(self):
-        """A padded position (mask=0) should be unattendable by ANY query."""
-        attn = torch.tensor([[1, 1, 0, 0]], dtype=torch.long)
-        mask = _broadcast_causal_mask(bsz=1, seq_len=4, kv_len=4, attention_mask=attn)
-        m = mask[0, 0]
-        # Every row's positions 2 and 3 should be -inf-equivalent.
-        for i in range(4):
-            assert m[i, 2].item() < -1e30
-            assert m[i, 3].item() < -1e30
-        # Position 0 should always be attendable for queries 0+ (since mask[0]==1)
-        assert m[0, 0].item() == 0.0
-        assert m[1, 0].item() == 0.0
-        # Position 1 should be attendable for queries 1+ but not 0 (causal).
-        assert m[1, 1].item() == 0.0
-        assert m[0, 1].item() < -1e30  # blocked by causal
-
-    def test_dtype_propagates(self):
-        attn = torch.ones((1, 2), dtype=torch.long)
-        for dtype in [torch.float32, torch.bfloat16, torch.float16]:
-            mask = _broadcast_causal_mask(
-                bsz=1, seq_len=2, kv_len=2, attention_mask=attn, dtype=dtype
-            )
-            assert mask.dtype == dtype
+def _mask_inputs(attention_mask: torch.Tensor, *, sliding_window: int | None = None):
+    config = transformers.PretrainedConfig()
+    config._attn_implementation = "eager"
+    config.sliding_window = sliding_window
+    batch_size, sequence_length = attention_mask.shape
+    return {
+        "config": config,
+        "input_embeds": torch.zeros((batch_size, sequence_length, 8), dtype=torch.float32),
+        "attention_mask": attention_mask,
+        "cache_position": torch.arange(sequence_length),
+        "past_key_values": None,
+    }
 
 
 @pytest.mark.parametrize(
-    "bsz,seq_len",
-    [(1, 4), (2, 8), (4, 16), (1, 32)],
+    "attention_mask",
+    [
+        torch.ones((2, 5), dtype=torch.long),
+        torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 0]], dtype=torch.long),
+        torch.tensor([[0, 0, 1, 1, 1], [0, 1, 1, 1, 1]], dtype=torch.long),
+    ],
+    ids=["unmasked", "right-padded", "left-padded"],
 )
-def test_no_grad_on_mask(bsz, seq_len):
-    """The mask must be a constant tensor — never gradient-tracked, since it's
-    a structural artifact derived from int inputs."""
-    attn = torch.ones((bsz, seq_len), dtype=torch.long)
-    mask = _broadcast_causal_mask(bsz=bsz, seq_len=seq_len, kv_len=seq_len, attention_mask=attn)
-    assert mask.requires_grad is False
+def test_causal_mask_matches_transformers_reference(attention_mask):
+    import transformers.masking_utils as masking_utils
+
+    inputs = _mask_inputs(attention_mask)
+    expected = masking_utils.create_causal_mask(**inputs)
+    actual = _create_export_causal_mask(**inputs)
+
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("window", [1, 2, 4])
+def test_sliding_window_mask_matches_transformers_reference(window):
+    import transformers.masking_utils as masking_utils
+
+    attention_mask = torch.tensor(
+        [[1, 1, 1, 1, 1], [0, 0, 1, 1, 1]],
+        dtype=torch.long,
+    )
+    inputs = _mask_inputs(attention_mask, sliding_window=window)
+    expected = masking_utils.create_sliding_window_causal_mask(**inputs)
+    actual = _create_export_sliding_window_causal_mask(**inputs)
+
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_export_mask_uses_input_embedding_dtype(dtype):
+    inputs = _mask_inputs(torch.ones((1, 3), dtype=torch.long))
+    inputs["input_embeds"] = inputs["input_embeds"].to(dtype)
+
+    mask = _create_export_causal_mask(**inputs)
+
+    assert mask.dtype == dtype
+
+
+def test_export_mask_rejects_unsupported_cached_decoding():
+    inputs = _mask_inputs(torch.ones((1, 3), dtype=torch.long))
+    inputs["past_key_values"] = object()
+
+    with pytest.raises(ValueError, match="cached decoding"):
+        _create_export_causal_mask(**inputs)
+
+
+def test_patch_installs_production_functions_in_both_modules():
+    import transformers.masking_utils as masking_utils
+    import transformers.models.qwen3.modeling_qwen3 as qwen3_module
+
+    originals = {
+        (module, name): getattr(module, name)
+        for module in (masking_utils, qwen3_module)
+        for name in ("create_causal_mask", "create_sliding_window_causal_mask")
+    }
+    try:
+        patch_masking_for_export()
+
+        assert masking_utils.create_causal_mask is _create_export_causal_mask
+        assert qwen3_module.create_causal_mask is _create_export_causal_mask
+        assert (
+            masking_utils.create_sliding_window_causal_mask
+            is _create_export_sliding_window_causal_mask
+        )
+        assert (
+            qwen3_module.create_sliding_window_causal_mask
+            is _create_export_sliding_window_causal_mask
+        )
+    finally:
+        for (module, name), function in originals.items():
+            setattr(module, name, function)
+
+
+def test_patch_fails_fast_when_transformers_contract_is_missing():
+    import transformers.masking_utils as masking_utils
+    import transformers.models.qwen3.modeling_qwen3 as qwen3_module
+
+    original = qwen3_module.create_causal_mask
+    del qwen3_module.create_causal_mask
+    try:
+        with pytest.raises(RuntimeError, match="expected .*create_causal_mask"):
+            patch_masking_for_export()
+    finally:
+        qwen3_module.create_causal_mask = original
+
+    assert masking_utils.create_causal_mask is not _create_export_causal_mask

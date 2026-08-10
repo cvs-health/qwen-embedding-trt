@@ -21,6 +21,8 @@ logits. This is the key change vs serving Qwen as a generation model.
 
 from __future__ import annotations
 
+import inspect
+
 import torch
 from transformers import AutoModel
 
@@ -35,25 +37,26 @@ def last_token_pool(
     padding, right padding, and batches containing both padding layouts. Every
     row must contain at least one unmasked token.
     """
-    if last_hidden_state.ndim != 3:
-        raise ValueError("last_hidden_state must have shape (batch, sequence, hidden)")
-    if attention_mask.ndim != 2:
-        raise ValueError("attention_mask must have shape (batch, sequence)")
-    if last_hidden_state.shape[:2] != attention_mask.shape:
-        raise ValueError("attention_mask shape must match the first two hidden-state dimensions")
-
     mask = attention_mask.to(dtype=torch.bool)
-    # Keep data-dependent validation out of the exported graph. Tokenizers
-    # always emit at least one token, while direct eager callers get a useful
-    # error instead of silently gathering position zero for an invalid row.
+    # Keep Python and data-dependent validation out of the exported graph.
+    # Tokenizers always emit at least one token, while direct eager callers get
+    # useful errors instead of a trace frozen to the example input's shapes.
     if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+        if last_hidden_state.ndim != 3:
+            raise ValueError("last_hidden_state must have shape (batch, sequence, hidden)")
+        if attention_mask.ndim != 2:
+            raise ValueError("attention_mask must have shape (batch, sequence)")
+        if last_hidden_state.shape[:2] != attention_mask.shape:
+            raise ValueError(
+                "attention_mask shape must match the first two hidden-state dimensions"
+            )
         if not torch.all(mask.any(dim=1)):
             raise ValueError("attention_mask rows must contain at least one unmasked token")
 
     positions = torch.arange(mask.shape[1], device=mask.device).unsqueeze(0)
     last_indices = positions.expand_as(mask).masked_fill(~mask, -1).amax(dim=1)
-    batch_indices = torch.arange(last_hidden_state.shape[0], device=last_hidden_state.device)
-    return last_hidden_state[batch_indices, last_indices]
+    gather_indices = last_indices[:, None, None].expand(-1, 1, last_hidden_state.shape[-1])
+    return last_hidden_state.gather(dim=1, index=gather_indices).squeeze(1)
 
 
 class QwenLastTokenEmbeddings(torch.nn.Module):
@@ -102,10 +105,141 @@ class QwenLastTokenEmbeddings(torch.nn.Module):
         return torch.nn.functional.normalize(last.float(), p=2, dim=-1)  # FP32
 
 
+def _validate_export_mask_inputs(
+    input_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache_position: torch.Tensor | None,
+    past_key_values,
+    position_ids: torch.Tensor | None,
+    or_mask_function,
+    and_mask_function,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate the intentionally narrow full-sequence export contract."""
+    if attention_mask is None or attention_mask.ndim != 2:
+        raise ValueError("ONNX export requires a 2D attention_mask")
+    if cache_position is None:
+        cache_position = torch.arange(attention_mask.shape[-1], device=attention_mask.device)
+    if past_key_values is not None:
+        raise ValueError("ONNX export does not support cached decoding")
+    if or_mask_function is not None or and_mask_function is not None:
+        raise ValueError("ONNX export does not support custom mask functions")
+    del input_embeds, position_ids
+    return attention_mask, cache_position
+
+
+def _create_export_causal_mask(
+    config,
+    input_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache_position: torch.Tensor | None,
+    past_key_values=None,
+    position_ids: torch.Tensor | None = None,
+    or_mask_function=None,
+    and_mask_function=None,
+    **_,
+) -> torch.Tensor:
+    """Create an ONNX-exportable additive causal mask."""
+    del config
+    attention_mask, cache_position = _validate_export_mask_inputs(
+        input_embeds,
+        attention_mask,
+        cache_position,
+        past_key_values,
+        position_ids,
+        or_mask_function,
+        and_mask_function,
+    )
+    bsz = input_embeds.shape[0]
+    kv_len = attention_mask.shape[-1]
+    seq_len = cache_position.shape[0]
+    q_pos = cache_position.unsqueeze(1)
+    k_idx = torch.arange(kv_len, device=input_embeds.device).unsqueeze(0)
+    causal = (q_pos >= k_idx).unsqueeze(0).unsqueeze(0)
+    pad = attention_mask[:, None, None, :].to(torch.bool)
+    additive = torch.zeros(
+        bsz,
+        1,
+        seq_len,
+        kv_len,
+        dtype=input_embeds.dtype,
+        device=input_embeds.device,
+    )
+    return additive.masked_fill(~(causal & pad), torch.finfo(input_embeds.dtype).min)
+
+
+def _create_export_sliding_window_causal_mask(
+    config,
+    input_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache_position: torch.Tensor | None,
+    past_key_values=None,
+    position_ids: torch.Tensor | None = None,
+    or_mask_function=None,
+    and_mask_function=None,
+    **_,
+) -> torch.Tensor:
+    """Create an ONNX-exportable sliding-window additive causal mask."""
+    attention_mask, cache_position = _validate_export_mask_inputs(
+        input_embeds,
+        attention_mask,
+        cache_position,
+        past_key_values,
+        position_ids,
+        or_mask_function,
+        and_mask_function,
+    )
+    bsz = input_embeds.shape[0]
+    kv_len = attention_mask.shape[-1]
+    seq_len = cache_position.shape[0]
+    window = getattr(config, "sliding_window", None)
+    if window is None:
+        window = kv_len
+    q_pos = cache_position.unsqueeze(1)
+    k_idx = torch.arange(kv_len, device=input_embeds.device).unsqueeze(0)
+    causal = (q_pos >= k_idx) & ((q_pos - k_idx) < window)
+    causal = causal.unsqueeze(0).unsqueeze(0)
+    pad = attention_mask[:, None, None, :].to(torch.bool)
+    additive = torch.zeros(
+        bsz,
+        1,
+        seq_len,
+        kv_len,
+        dtype=input_embeds.dtype,
+        device=input_embeds.device,
+    )
+    return additive.masked_fill(~(causal & pad), torch.finfo(input_embeds.dtype).min)
+
+
+_EXPECTED_MASK_PARAMETERS = {
+    "config",
+    "input_embeds",
+    "attention_mask",
+    "cache_position",
+    "past_key_values",
+}
+
+
+def _require_transformers_masking_contract(module, function_name: str) -> None:
+    function = getattr(module, function_name, None)
+    if function is None:
+        raise RuntimeError(
+            "Unsupported transformers version: expected "
+            f"{module.__name__}.{function_name}; install transformers>=4.53.3,<5"
+        )
+    parameters = set(inspect.signature(function).parameters)
+    missing = _EXPECTED_MASK_PARAMETERS - parameters
+    if missing:
+        missing_names = ", ".join(sorted(missing))
+        raise RuntimeError(
+            "Unsupported transformers masking API: "
+            f"{module.__name__}.{function_name} is missing parameters: {missing_names}"
+        )
+
+
 def patch_masking_for_export(dtype: torch.dtype = torch.bfloat16) -> None:
     """Replace transformers' vmap-based mask builders with broadcast equivalents.
 
-    transformers >= 4.51 builds the causal mask via ``_vmap_for_bhqkv`` inside
+    transformers >= 4.53 builds the causal mask via ``_vmap_for_bhqkv`` inside
     ``create_causal_mask`` (and ``create_sliding_window_causal_mask``). Both
     ONNX export paths fail on vmap:
 
@@ -124,64 +258,22 @@ def patch_masking_for_export(dtype: torch.dtype = torch.bfloat16) -> None:
 
     Idempotent — safe to call multiple times.
     """
-    import transformers.masking_utils as mu
-    import transformers.models.qwen3.modeling_qwen3 as qwen3_mod
+    del dtype  # retained for API compatibility; input embeddings define graph dtype
+    try:
+        import transformers.masking_utils as mu
+        import transformers.models.qwen3.modeling_qwen3 as qwen3_mod
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Unsupported transformers version: masking_utils requires transformers>=4.53.3,<5"
+        ) from exc
 
-    _export_dtype = dtype  # captured by the inner functions below
-
-    def _causal_mask(
-        config,
-        attention_mask,
-        input_embeds=None,
-        cache_position=None,
-        past_key_values=None,
-        output_attentions=False,
-        **_,
-    ):
-        bsz = attention_mask.shape[0]
-        device = attention_mask.device
-        dtype = input_embeds.dtype if input_embeds is not None else _export_dtype
-        kv_len = attention_mask.shape[-1]
-        if cache_position is None:
-            cache_position = torch.arange(kv_len, device=device)
-        seq_len = cache_position.shape[0]
-        q_pos = cache_position.unsqueeze(1)  # (q, 1)
-        k_idx = torch.arange(kv_len, device=device).unsqueeze(0)  # (1, k)
-        causal = (q_pos >= k_idx).unsqueeze(0).unsqueeze(0)  # (1, 1, q, k)
-        pad = attention_mask[:, None, None, :].to(torch.bool)  # (bsz, 1, 1, k)
-        additive = torch.zeros(bsz, 1, seq_len, kv_len, dtype=dtype, device=device)
-        return additive.masked_fill(~(causal & pad), torch.finfo(dtype).min)
-
-    def _sw_mask(
-        config,
-        attention_mask,
-        input_embeds=None,
-        cache_position=None,
-        past_key_values=None,
-        output_attentions=False,
-        **_,
-    ):
-        bsz = attention_mask.shape[0]
-        device = attention_mask.device
-        dtype = input_embeds.dtype if input_embeds is not None else _export_dtype
-        kv_len = attention_mask.shape[-1]
-        if cache_position is None:
-            cache_position = torch.arange(kv_len, device=device)
-        seq_len = cache_position.shape[0]
-        window = getattr(config, "sliding_window", None) or kv_len
-        q_pos = cache_position.unsqueeze(1)
-        k_idx = torch.arange(kv_len, device=device).unsqueeze(0)
-        causal = (q_pos >= k_idx) & ((q_pos - k_idx) < window)
-        causal = causal.unsqueeze(0).unsqueeze(0)
-        pad = attention_mask[:, None, None, :].to(torch.bool)
-        additive = torch.zeros(bsz, 1, seq_len, kv_len, dtype=dtype, device=device)
-        return additive.masked_fill(~(causal & pad), torch.finfo(dtype).min)
-
-    for name, fn in [
-        ("create_causal_mask", _causal_mask),
-        ("create_sliding_window_causal_mask", _sw_mask),
-    ]:
-        if hasattr(mu, name):
-            setattr(mu, name, fn)
-        if hasattr(qwen3_mod, name):
-            setattr(qwen3_mod, name, fn)
+    replacements = {
+        "create_causal_mask": _create_export_causal_mask,
+        "create_sliding_window_causal_mask": _create_export_sliding_window_causal_mask,
+    }
+    for module in (mu, qwen3_mod):
+        for name in replacements:
+            _require_transformers_masking_contract(module, name)
+    for module in (mu, qwen3_mod):
+        for name, function in replacements.items():
+            setattr(module, name, function)
