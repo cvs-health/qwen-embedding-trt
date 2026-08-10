@@ -4,7 +4,7 @@
 """ONNX export for the wrapped Qwen3 embedding model.
 
 Defaults are tuned for the failure modes we hit on PyTorch 2.5 + transformers
-4.51 + onnxscript 0.7:
+4.53.3 + onnxscript 0.7:
 
 * ``dynamo=False`` — forces the TorchScript exporter. The dynamo path emits
   at opset ~21 then asks ``onnxscript`` to downconvert to 17, which fails
