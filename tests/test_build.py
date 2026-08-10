@@ -8,8 +8,6 @@ The actual trtexec invocation is GPU-only and lives in the e2e suite.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from qwen_embedding_trt.build import find_trtexec

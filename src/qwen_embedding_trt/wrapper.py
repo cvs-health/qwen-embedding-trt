@@ -25,6 +25,37 @@ import torch
 from transformers import AutoModel
 
 
+def last_token_pool(
+    last_hidden_state: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Gather the final unmasked token from each sequence.
+
+    Unlike ``attention_mask.sum(dim=1) - 1``, this remains correct for left
+    padding, right padding, and batches containing both padding layouts. Every
+    row must contain at least one unmasked token.
+    """
+    if last_hidden_state.ndim != 3:
+        raise ValueError("last_hidden_state must have shape (batch, sequence, hidden)")
+    if attention_mask.ndim != 2:
+        raise ValueError("attention_mask must have shape (batch, sequence)")
+    if last_hidden_state.shape[:2] != attention_mask.shape:
+        raise ValueError("attention_mask shape must match the first two hidden-state dimensions")
+
+    mask = attention_mask.to(dtype=torch.bool)
+    # Keep data-dependent validation out of the exported graph. Tokenizers
+    # always emit at least one token, while direct eager callers get a useful
+    # error instead of silently gathering position zero for an invalid row.
+    if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+        if not torch.all(mask.any(dim=1)):
+            raise ValueError("attention_mask rows must contain at least one unmasked token")
+
+    positions = torch.arange(mask.shape[1], device=mask.device).unsqueeze(0)
+    last_indices = positions.expand_as(mask).masked_fill(~mask, -1).amax(dim=1)
+    batch_indices = torch.arange(last_hidden_state.shape[0], device=last_hidden_state.device)
+    return last_hidden_state[batch_indices, last_indices]
+
+
 class QwenLastTokenEmbeddings(torch.nn.Module):
     """Qwen3 backbone + last-token pooling + L2 norm.
 
@@ -66,12 +97,7 @@ class QwenLastTokenEmbeddings(torch.nn.Module):
         outputs = self.backbone(input_ids=ids, attention_mask=mask, use_cache=False)
         hidden = outputs.last_hidden_state  # (B, seq_len, hidden_size), BF16
 
-        # Index of the last real token per row. Works regardless of padding side.
-        seq_lens = mask.sum(dim=1) - 1
-        last = hidden[
-            torch.arange(hidden.size(0), device=hidden.device),
-            seq_lens,
-        ]  # (B, hidden_size)
+        last = last_token_pool(hidden, mask)
 
         return torch.nn.functional.normalize(last.float(), p=2, dim=-1)  # FP32
 
@@ -119,10 +145,10 @@ def patch_masking_for_export(dtype: torch.dtype = torch.bfloat16) -> None:
         if cache_position is None:
             cache_position = torch.arange(kv_len, device=device)
         seq_len = cache_position.shape[0]
-        q_pos = cache_position.unsqueeze(1)                       # (q, 1)
+        q_pos = cache_position.unsqueeze(1)  # (q, 1)
         k_idx = torch.arange(kv_len, device=device).unsqueeze(0)  # (1, k)
-        causal = (q_pos >= k_idx).unsqueeze(0).unsqueeze(0)       # (1, 1, q, k)
-        pad = attention_mask[:, None, None, :].to(torch.bool)     # (bsz, 1, 1, k)
+        causal = (q_pos >= k_idx).unsqueeze(0).unsqueeze(0)  # (1, 1, q, k)
+        pad = attention_mask[:, None, None, :].to(torch.bool)  # (bsz, 1, 1, k)
         additive = torch.zeros(bsz, 1, seq_len, kv_len, dtype=dtype, device=device)
         return additive.masked_fill(~(causal & pad), torch.finfo(dtype).min)
 

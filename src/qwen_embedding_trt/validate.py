@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from qwen_embedding_trt.wrapper import last_token_pool
+
 
 def cosine_per_row(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Per-row cosine similarity for two ``(N, D)`` matrices."""
@@ -66,12 +68,7 @@ def compute_baseline(
                 return_tensors="pt",
             ).to("cuda")
             out = model(**enc)
-            mask = enc["attention_mask"]
-            seq_lens = mask.sum(dim=1) - 1
-            last = out.last_hidden_state[
-                torch.arange(out.last_hidden_state.size(0), device=mask.device),
-                seq_lens,
-            ]
+            last = last_token_pool(out.last_hidden_state, enc["attention_mask"])
             normed = torch.nn.functional.normalize(last.float(), p=2, dim=1)
             embs.append(normed.cpu().numpy())
     return np.concatenate(embs, axis=0)
