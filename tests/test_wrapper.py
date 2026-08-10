@@ -23,8 +23,8 @@ class _MockBackboneOutput:
 class _MockBackbone(torch.nn.Module):
     """Mocks just enough of an HF AutoModel to drive the wrapper.
 
-    Per-token hidden state at position ``i`` is a constant vector ``[i, i, ..., i]``
-    in BF16, so the last-token gather is easy to verify by inspection.
+    Per-token hidden states point in different directions, so selecting the
+    wrong token remains observable after L2 normalization.
     """
 
     def __init__(self, hidden_size: int):
@@ -33,9 +33,10 @@ class _MockBackbone(torch.nn.Module):
 
     def forward(self, input_ids, attention_mask, use_cache=False):
         bsz, seq_len = input_ids.shape
-        # (B, S, H) where hidden[b, s, :] = float(s)
-        positions = torch.arange(seq_len, dtype=torch.bfloat16).view(1, seq_len, 1)
-        hidden = positions.expand(bsz, seq_len, self.hidden_size).contiguous()
+        positions = torch.arange(1, seq_len + 1, dtype=torch.float32).view(1, seq_len, 1)
+        features = torch.arange(1, self.hidden_size + 1, dtype=torch.float32).view(1, 1, -1)
+        hidden = (positions * features + features.square()).to(torch.bfloat16)
+        hidden = hidden.expand(bsz, -1, -1).contiguous()
         return _MockBackboneOutput(hidden)
 
 
@@ -72,9 +73,9 @@ class TestWrapper:
         # Different per-row mask sums so we exercise different last positions.
         mask = torch.tensor(
             [
-                [1] * 5 + [0] * 11,   # last real token at index 4
-                [1] * 10 + [0] * 6,   # last real token at index 9
-                [1] * 16,             # last real token at index 15
+                [1] * 5 + [0] * 11,  # last real token at index 4
+                [1] * 10 + [0] * 6,  # last real token at index 9
+                [1] * 16,  # last real token at index 15
             ],
             dtype=torch.int32,
         )
@@ -83,25 +84,48 @@ class TestWrapper:
         torch.testing.assert_close(norms, torch.ones(3), atol=1e-5, rtol=1e-5)
 
     def test_last_token_index_uses_attention_mask(self):
-        """With mock backbone, hidden[b, s] = float(s), so the pre-norm output
-        for row b is the constant vector [last_pos, last_pos, ...]. After L2
-        normalization it's just (1/sqrt(H), ..., 1/sqrt(H)) — we can't directly
-        recover last_pos. So we test that DIFFERENT mask sums produce the same
-        normalized output (since direction is identical), which proves the
-        gather happened (rather than e.g., averaging which would shift values)."""
+        """Different last-token positions must retain different directions."""
         w = _make_wrapper(hidden_size=4)
         ids = torch.zeros((2, 8), dtype=torch.int32)
         mask = torch.tensor(
             [
-                [1] * 8,       # last real index 7
+                [1] * 8,  # last real index 7
                 [1] * 4 + [0] * 4,  # last real index 3
             ],
             dtype=torch.int32,
         )
         out = w(ids, mask)
-        # Both rows had a constant pre-norm vector (just different magnitudes),
-        # so their L2-normed forms should be identical.
-        torch.testing.assert_close(out[0], out[1], atol=1e-5, rtol=1e-5)
+        assert not torch.allclose(out[0], out[1])
+
+    @pytest.mark.parametrize(
+        ("mask", "expected_positions"),
+        [
+            ([[0, 0, 1, 1, 1], [0, 1, 1, 1, 1]], [4, 4]),
+            ([[1, 1, 1, 0, 0], [1, 1, 1, 1, 0]], [2, 3]),
+            ([[1, 1, 1, 1, 1], [1, 1, 1, 1, 1]], [4, 4]),
+            ([[0, 1, 1, 0, 0], [1, 0, 1, 0, 0]], [2, 2]),
+        ],
+        ids=["left-padding", "right-padding", "no-padding", "noncontiguous-mask"],
+    )
+    def test_last_token_pooling_is_padding_independent(self, mask, expected_positions):
+        from qwen_embedding_trt.wrapper import last_token_pool
+
+        hidden = torch.arange(2 * 5 * 3, dtype=torch.float32).reshape(2, 5, 3)
+        attention_mask = torch.tensor(mask, dtype=torch.int32)
+
+        actual = last_token_pool(hidden, attention_mask)
+        expected = hidden[torch.arange(2), torch.tensor(expected_positions)]
+
+        torch.testing.assert_close(actual, expected)
+
+    def test_last_token_pool_rejects_all_padding_rows(self):
+        from qwen_embedding_trt.wrapper import last_token_pool
+
+        hidden = torch.zeros((2, 4, 3))
+        mask = torch.tensor([[1, 1, 0, 0], [0, 0, 0, 0]])
+
+        with pytest.raises(ValueError, match="at least one unmasked token"):
+            last_token_pool(hidden, mask)
 
     def test_int32_inputs_are_cast_to_long(self):
         """The wrapper should not raise on INT32 inputs; the cast to int64
