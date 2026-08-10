@@ -108,11 +108,15 @@ HTTP API (`/v2/models/{model_name}/infer`) directly — no adapter layer needed.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                  # unit + onnxruntime smoke tests, CPU only
-pytest -m gpu           # full e2e against a real Qwen checkpoint, requires GPU
+pytest -m "not gpu"     # unit + ONNX Runtime integration tests, CPU only
+
+# Opt-in TensorRT build smoke test; requires a GPU, trtexec, and real exported ONNX
+QWEN_TRT_ONNX=/path/to/model.onnx pytest -m gpu
 ```
 
-CI runs the CPU tests on every PR. The GPU test is documented as a manual pre-release check.
+CI runs the CPU tests on every PR. A release is not TensorRT-validated until the
+real-checkpoint engine build and live Triton fidelity checks in
+[GPU validation](docs/gpu-validation.md) pass on a supported NVIDIA system.
 
 ## License
 

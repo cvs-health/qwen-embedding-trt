@@ -8,9 +8,12 @@ The actual trtexec invocation is GPU-only and lives in the e2e suite.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
-from qwen_embedding_trt.build import find_trtexec
+from qwen_embedding_trt.build import build_engine, find_trtexec
 
 
 class TestFindTrtexec:
@@ -37,10 +40,35 @@ class TestFindTrtexec:
 
 @pytest.mark.gpu
 class TestBuildEngineE2E:
-    """Integration test — requires GPU + trtexec + an exported ONNX model.
+    """Integration test requiring a GPU, trtexec, and an exported ONNX model.
 
-    Skipped by default (gpu marker). Run with: pytest -m gpu
+    Set QWEN_TRT_ONNX to opt in. The explicit artifact prevents this test from
+    downloading a multi-gigabyte checkpoint or silently exercising a toy graph.
     """
 
     def test_build_engine_smoke(self, tmp_path):
-        pytest.skip("e2e build test requires a real ONNX checkpoint — see examples/")
+        onnx_value = os.environ.get("QWEN_TRT_ONNX")
+        if not onnx_value:
+            pytest.skip("set QWEN_TRT_ONNX to an exported Qwen ONNX model")
+
+        onnx_path = Path(onnx_value).expanduser().resolve()
+        if not onnx_path.is_file():
+            pytest.fail(f"QWEN_TRT_ONNX does not exist: {onnx_path}")
+
+        plan_value = os.environ.get("QWEN_TRT_PLAN")
+        plan_path = (
+            Path(plan_value).expanduser().resolve() if plan_value else tmp_path / "model.plan"
+        )
+        plan_path = build_engine(
+            onnx_path,
+            plan_path,
+            min_batch=1,
+            opt_batch=1,
+            max_batch=1,
+            seq_len=int(os.environ.get("QWEN_TRT_SEQ_LEN", "384")),
+            precision=os.environ.get("QWEN_TRT_PRECISION", "bf16"),
+            trtexec_path=os.environ.get("TRTEXEC"),
+        )
+
+        assert plan_path.is_file()
+        assert plan_path.stat().st_size > 0

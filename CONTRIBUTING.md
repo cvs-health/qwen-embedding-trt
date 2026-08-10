@@ -24,10 +24,13 @@ before opening a new one. When filing a bug, include:
    pytest
    ```
 4. If your change touches the ONNX export or engine build path, run the GPU
-   end-to-end test against a real checkpoint before submitting:
+   engine-build smoke test against a real exported checkpoint, then complete
+   the live Triton validation checklist before submitting:
    ```bash
-   pytest -m gpu
+   QWEN_TRT_ONNX=/path/to/model.onnx pytest -m gpu
    ```
+   See [GPU validation](docs/gpu-validation.md) for the complete procedure and
+   required evidence.
 5. Update documentation and the `NOTICE` file if you add new third-party
    dependencies.
 6. Open the PR against `main` with a clear description of what changes and why.

@@ -104,5 +104,5 @@ dynamic_batching {
 }
 ```
 
-For larger Qwen variants (4B, 8B), bump `dims[2560]` for the 4B and `dims[3584]`
+For larger Qwen variants (4B, 8B), bump `dims[2560]` for the 4B and `dims[4096]`
 for the 8B output. Tokenizer is the same family for all variants.
