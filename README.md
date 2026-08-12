@@ -21,6 +21,24 @@ This repo bridges that gap: a small wrapper around `AutoModel` that produces las
 
 Validated on Qwen3-Embedding-0.6B and Qwen3-Embedding-4B; the same pipeline should work for the 8B variant unchanged.
 
+## Architecture
+
+```text
+Qwen3-Embedding checkpoint
+        ↓
+PyTorch backbone → last-token pooling → L2 normalization   (wrapper.py)
+        ↓
+ONNX graph with dynamic batch and fixed sequence length    (export.py)
+        ↓
+TensorRT engine with a batch optimization profile          (build.py)
+        ↓
+Triton tensorrt_plan → normalized FP32 embeddings
+```
+
+[`scripts/03_validate.py`](scripts/03_validate.py) compares the deployed
+TensorRT output with a BF16 Hugging Face reference; a successful engine build
+alone does not establish semantic correctness.
+
 ## Quickstart
 
 ```bash
@@ -60,7 +78,10 @@ Pass criterion: mean cosine ≥ 0.99 vs the BF16 HF reference. See [Validation](
 - Doesn't ship a serving container — load the resulting `.plan` into any Triton instance using the `tensorrt_plan` platform
 - Doesn't support non-Qwen3 architectures (the masking patch is Qwen3-specific)
 - Doesn't support FP16 (Qwen attention overflows FP16 → NaN; BF16 is required)
-- Doesn't support sequence lengths > 512 by default — change `MAX_SEQ_LEN` in the wrapper if you need longer
+- Uses one fixed sequence length per exported engine (384 by default), with a
+  dynamic batch dimension. Change `--max-seq-len` during ONNX export and use
+  the matching `SEQ_LEN` during the TensorRT build. ONNX and TensorRT support
+  dynamic sequence lengths, but this pipeline does not currently enable them.
 
 ## How it works
 
@@ -80,6 +101,14 @@ A naive single-file ONNX export of a 4B model produces an 8 GB protobuf, which p
 
 ### 5. `AutoModel`, not `AutoModelForCausalLM`
 `AutoModelForCausalLM` includes the LM head, so its outputs are vocab-size logits. `AutoModel` returns just the backbone, so we get `last_hidden_state` directly. This is the key change vs naive Qwen serving recipes.
+
+### 6. Last-token pooling preserves the model's readout
+
+`AutoModel` returns a hidden-state vector for every token. Qwen3-Embedding uses
+the final meaningful token as its sequence-level readout, so the wrapper selects
+that token and L2-normalizes it instead of introducing a different pooling
+strategy. `last_token_pool()` finds the last unmasked position, which supports
+both left- and right-padded batches.
 
 ## Validation
 
